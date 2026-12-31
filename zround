@@ -1,764 +1,1029 @@
 #!/usr/bin/env -S java --source 25
 import module java.net.http;
-import java.lang.module.ModuleDescriptor.Version;
 
-String name = MethodHandles.lookup().lookupClass().getName();
-String version = "2026-12-31.1";
+interface Boundary {
 
-static final Path HISTORY = Path.of("benchmarks");
-static final Path LOG_FILE = HISTORY.resolve("rounds.md");
-static final Path ANCHOR_FILE = HISTORY.resolve("anchor.txt");
-static final Path ROUNDS = Path.of("target", "rounds");
-static final Path RELEASES = Path.of("target", "releases");
-static final Path VERSION_FILE = Path.of("version.txt");
-static final String GITHUB = "https://github.com/";
-static final String OPEN = "open";
-static final String BEFORE = "before";
-static final String AFTER = "after";
-static final String LAST = "last";
-static final String ANCHOR = "anchor";
-static final String NOW = "now";
-/// With one measurement for each side, a rate can seem better or worse by chance.
-static final int PAIRS = 2;
-static final String TRIAL = "--trial";
-/// How often `confirm` measures each side, and for how long.
-static final int ALONE = 4;
-static final int ALONE_SECONDS = 4;
-/// In percent, as in `zcompare`.
-static final double LIMIT = 10;
-/// The exit code of `zcompare` for measurements that prove nothing.
-static final int NO_RESULT = 3;
+    String NAME = MethodHandles.lookup().lookupClass().getEnclosingClass().getName();
+    String VERSION = "2026-12-31.2";
 
-/// Copied from zcl, https://github.com/AdamBien/zcl — zero-dependency colour logger by Adam Bien, trimmed to the levels this script uses.
-enum Log {
+    int NOTHING_WORSE = 0;
+    int WORSE = 1;
+    int STOPPED = 2;
 
-    ERROR("\033[38;2;220;50;47m", System.err),
-    INFO("\033[38;2;133;153;0m", System.out),
-    SYSTEM("\033[38;2;38;139;210m", System.out),
-    WARNING("\033[38;2;181;137;0m", System.out);
+    /// With one measurement for each side, a rate can seem better or worse by chance.
+    int PAIRS = 2;
+    /// How often `confirm` measures each side.
+    int ALONE = 4;
 
-    static final String RESET = "\u001B[0m";
-    static final Pattern ANY_COLOR = Pattern.compile("\u001B\\[[0-9;]*m");
-    String color;
-    PrintStream out;
+    enum Command {
 
-    Log(String color, PrintStream out) {
-        this.color = color;
-        this.out = out;
+        HELP("-help"),
+        VERSION("-version"),
+        START("start", "<title>", "<workload>"),
+        CHECK("check"),
+        CONFIRM("confirm", "<workload>"),
+        RELEASE("release", "<last>", "<anchor>"),
+        ANCHOR("anchor");
+
+        String word;
+        List<String> syntax;
+
+        Command(String word, String... syntax) {
+            this.word = word;
+            this.syntax = List.of(syntax);
+        }
+
+        static Command of(String word) {
+            return Stream.of(values()).filter(command -> command.word.equals(word)).findFirst()
+                    .orElseThrow(() -> new IllegalStateException("no command `%s`, `%s -help` lists them".formatted(word, NAME)));
+        }
+
+        boolean accepts(List<String> parameters) {
+            return parameters.size() == this.syntax.size() || this == RELEASE && parameters.isEmpty();
+        }
+
+        boolean acceptsTrial() {
+            return !Set.of(START, CONFIRM, ANCHOR).contains(this);
+        }
+
+        String needs() {
+            if (this.syntax.isEmpty()) {
+                return "takes no parameters";
+            }
+            return "needs " + String.join(" ", this.syntax) + (this == RELEASE ? " or nothing" : "");
+        }
     }
 
-    void out(String message) {
-        this.out.println(this.color + message + RESET);
+    record Invocation(Command command, List<String> parameters, boolean trial) {
+
+        static Invocation of(List<String> arguments) {
+            var words = arguments.stream().filter(argument -> !argument.equals(Control.TRIAL)).toList();
+            if (words.isEmpty()) {
+                return new Invocation(Command.HELP, List.of(), false);
+            }
+            var command = Command.of(words.getFirst());
+            var parameters = words.subList(1, words.size());
+            var trial = arguments.contains(Control.TRIAL);
+            if (!command.accepts(parameters)) {
+                throw new IllegalStateException("`%s %s` %s, but got %s".formatted(NAME, command.word, command.needs(),
+                        parameters.isEmpty() ? "none" : "`" + String.join("` `", parameters) + "`"));
+            }
+            if (trial && !command.acceptsTrial()) {
+                throw new IllegalStateException("%s works with check or release, not with %s".formatted(Control.TRIAL, command.word));
+            }
+            return new Invocation(command, parameters, trial);
+        }
     }
 
-    static String withoutColor(String text) {
-        return ANY_COLOR.matcher(text).replaceAll("");
+    static void run(List<String> arguments) {
+        IO.println(NAME + " " + VERSION);
+        System.exit(exitCode(arguments));
+    }
+
+    /// Java ends with 1 when nobody catches an exception, which would mean here that something got worse.
+    static int exitCode(List<String> arguments) {
+        try {
+            return dispatch(Invocation.of(arguments));
+        } catch (IOException | IllegalStateException stopped) {
+            Log.error(stopped.getMessage());
+        } catch (Exception unexpected) {
+            Log.error("unexpected failure", unexpected);
+        }
+        return STOPPED;
+    }
+
+    static int dispatch(Invocation invocation) throws IOException, InterruptedException {
+        var parameters = invocation.parameters();
+        return switch (invocation.command()) {
+            case HELP -> help();
+            case VERSION -> NOTHING_WORSE;
+            case START -> start(parameters.getFirst(), parameters.getLast());
+            case CHECK -> check(invocation.trial());
+            case CONFIRM -> confirm(parameters.getFirst());
+            case RELEASE -> parameters.isEmpty() ? release(invocation.trial())
+                    : release(Path.of(parameters.getFirst()), Path.of(parameters.getLast()), invocation.trial());
+            case ANCHOR -> anchor();
+        };
+    }
+
+    static int help() {
+        IO.println("""
+                Usage: %1$s start <title> <workload>   Test and profile the project as it is, and open a round
+                       %1$s check                      Test the change, and measure it in turn with the start
+                       %1$s confirm <workload>         Measure one workload of the round alone, when its result is in doubt
+                       %1$s release                    Test the project as it is, and measure it in turn with the last release and the anchor
+                       %1$s release <last> <anchor>    The same with two jars of your own choice
+                       %1$s anchor                     Take the newest release as the anchor
+                  --trial   With check or release: measure once without warm-up, to try this script and not the project.
+                            A trial proves nothing, so nothing of it gets into %3$s
+                  -help     Show this help
+                  -version  Show version
+                Run it in the folder of the project, which needs a benchmark: a script with a name that ends with Bench.
+                The log is %2$s, everything else is in %4$s and %5$s. A second check of the same change adds measurements.
+                `release` needs no round. It downloads the last release, and the anchor, an older release that %7$s names.
+                It keeps the metrics as %3$s/<version>.tsv, with the version of %6$s.
+                It commits nothing and takes no change back.
+                Needs git, zunit, zcompare and zprofile on the PATH.
+                Exit code: 0 nothing got worse, 1 something got worse, 2 it cannot go on, 3 a trial, which proves nothing
+                """.formatted(NAME, Entity.LOG_FILE, Entity.HISTORY, Entity.ROUNDS, Entity.RELEASES, Entity.VERSION_FILE, Entity.ANCHOR_FILE));
+        return NOTHING_WORSE;
+    }
+
+    /// Opens a round for one change: tests and profiles the project as it is, and keeps what `check` needs to compare with it.
+    /// The log gets its entry last, so a start that fails leaves no round behind.
+    static int start(String title, String workload) throws IOException, InterruptedException {
+        var last = Control.lastRound();
+        if (last.isPresent() && !last.get().isDecided()) {
+            throw new IllegalStateException("round %d has no decision yet, write it into %s".formatted(last.get().number(), Entity.LOG_FILE));
+        }
+        var round = Entity.Round.opened(last.map(Entity.Round::number).orElse(0) + 1, title, workload);
+        Control.keepStart(round);
+        var classes = build(round.classes(Entity.Side.BEFORE));
+        Control.requireWorkload(round.workload(), Control.benchmarkOf(round), classes);
+        test(classes);
+        var profile = profile(round, Entity.Side.BEFORE);
+        Control.open(round, profile);
+        IO.println(profile);
+        Log.system("round %d is open: write the expectation into %s, make one change, then run `%s check`"
+                .formatted(round.number(), Entity.LOG_FILE, NAME));
+        return NOTHING_WORSE;
+    }
+
+    /// Tests the change, measures it in turn with the project of the start, and writes the result into the log.
+    /// The expectation has to be there before, so the result cannot shape it.
+    /// The answer is the exit code of `zcompare`: 0 when nothing got worse.
+    static int check(boolean trial) throws IOException, InterruptedException {
+        var round = currentRound();
+        if (round.isDecided()) {
+            throw new IllegalStateException("round %d is decided, start a new one".formatted(round.number()));
+        }
+        if (!round.isExpected()) {
+            throw new IllegalStateException("write what you expect of round %d into %s before you measure".formatted(round.number(), Entity.LOG_FILE));
+        }
+        var change = Control.change(round);
+        test(build(round.classes(Entity.Side.AFTER)));
+        if (trial) {
+            return tried(round);
+        }
+        Control.forgetOtherChange(round, change);
+        measure(round, round.folder(), false);
+        var comparison = Control.compare(round.folder(), Entity.Side.BEFORE, Entity.Side.AFTER);
+        if (comparison.exitCode() > 1) {
+            throw new IllegalStateException("nothing is written into %s:\n%s".formatted(Entity.LOG_FILE, comparison.output()));
+        }
+        var profile = profile(round, Entity.Side.AFTER);
+        Control.keepResult(comparison.withoutBanner(), profile);
+        IO.println(comparison.output() + "\n" + profile);
+        if (comparison.exitCode() != 0) {
+            Log.warning("this can be chance: `%s confirm <workload>` measures one workload alone".formatted(NAME));
+        }
+        Log.system("the change is kept as %s, write the decision into %s".formatted(round.patch(), Entity.LOG_FILE));
+        return comparison.exitCode();
+    }
+
+    /// A trial goes through the same steps in a folder of its own: neither the log nor the measurements of the round change.
+    static int tried(Entity.Round round) throws IOException, InterruptedException {
+        var folder = round.file("trial");
+        Control.empty(folder);
+        measure(round, folder, true);
+        return compared("the start of the round", folder, Entity.Side.BEFORE, Entity.Side.AFTER).exitCode();
+    }
+
+    /// Measures one workload alone, before and after in turn, since a metric among many can seem worse by chance.
+    static int confirm(String workload) throws IOException, InterruptedException {
+        var round = currentRound();
+        if (!Files.isDirectory(round.classes(Entity.Side.AFTER))) {
+            throw new IllegalStateException("round %d has nothing to confirm, run `%s check` first".formatted(round.number(), NAME));
+        }
+        Control.requireWorkload(workload, Control.benchmarkOf(round), round.classes(Entity.Side.AFTER));
+        var rates = Map.of(Entity.Side.BEFORE, new ArrayList<Double>(), Entity.Side.AFTER, new ArrayList<Double>());
+        for (var pair = 1; pair <= ALONE; pair++) {
+            Log.info("measure %s, %d of %d, leave the machine alone".formatted(workload, pair, ALONE));
+            for (var side : Entity.Side.ofPair(pair)) {
+                rates.get(side).add(Control.rate(round, side, workload));
+            }
+        }
+        var alone = Entity.Alone.of(workload, rates.get(Entity.Side.BEFORE), rates.get(Entity.Side.AFTER));
+        Control.keepConfirmation(alone.table());
+        IO.println(alone.table());
+        return alone.verdict() == Entity.Verdict.WORSE ? WORSE : NOTHING_WORSE;
+    }
+
+    static int release(boolean trial) throws IOException, InterruptedException {
+        var releases = Control.releases();
+        var tag = Control.anchor()
+                .orElseThrow(() -> new IllegalStateException("no anchor to compare with, `%s anchor` takes the newest release".formatted(NAME)));
+        Control.keepOutOfGit(Entity.RELEASES);
+        var jarName = Control.jarName();
+        // The jar of a tag never changes, so it is fetched once.
+        var anchor = Entity.RELEASES.resolve(tag + ".jar");
+        if (!Files.exists(anchor)) {
+            download("%sdownload/%s/%s".formatted(releases, tag, jarName), anchor);
+        }
+        var last = download(releases + "latest/download/" + jarName, Entity.RELEASES.resolve("last.jar"));
+        return release(last, anchor, trial);
+    }
+
+    /// Measures the project as it is in turn with two released jars, and keeps its metrics in the history.
+    /// The last release shows a sudden loss, the anchor a slow one: many small losses that each pass as noise.
+    /// The answer is the worse exit code of the two comparisons.
+    static int release(Path last, Path anchor, boolean trial) throws IOException, InterruptedException {
+        var benchmark = Control.benchmark();
+        var released = Control.version();
+        Control.requireBenchmarked(benchmark, last);
+        Control.requireBenchmarked(benchmark, anchor);
+        var lastVersion = Control.versionOf(last);
+        var anchorVersion = Control.versionOf(anchor);
+        if (lastVersion.compareTo(anchorVersion) < 0) {
+            throw new IllegalStateException("the last release %s is older than the anchor %s, swap them".formatted(lastVersion, anchorVersion));
+        }
+        warnIfReleased(released);
+        var folder = Entity.RELEASES.resolve(trial ? released + "-trial" : released);
+        Control.keepOutOfGit(Entity.RELEASES);
+        Control.empty(folder);
+        var classes = build(folder.resolve(Entity.Side.NOW.label()));
+        test(classes);
+        var versions = Map.of(Entity.Side.LAST, last, Entity.Side.ANCHOR, anchor, Entity.Side.NOW, classes);
+        for (var side : Entity.Side.OF_RELEASE) {
+            var run = Control.measurements(folder, side).size() + 1;
+            Log.info("measure %s, %d of 2, leave the machine alone".formatted(side.label(), run));
+            Control.measure(benchmark, versions.get(side), trial, folder.resolve(side.measurement(run)));
+        }
+        var withLast = compared("the last release, " + lastVersion, folder, Entity.Side.LAST, Entity.Side.NOW);
+        var withAnchor = compared("the anchor, " + anchorVersion, folder, Entity.Side.ANCHOR, Entity.Side.NOW);
+        var exitCode = Math.max(withLast.exitCode(), withAnchor.exitCode());
+        if (exitCode == 0) {
+            warnIfBetter(withAnchor);
+        }
+        var history = (exitCode == Entity.Finished.NO_RESULT ? folder : Entity.HISTORY).resolve(released + ".tsv");
+        Control.keepHistory(history, released, Control.measurements(folder, Entity.Side.NOW));
+        Log.system("\nthe metrics of %s are kept as %s".formatted(released, history));
+        return exitCode;
+    }
+
+    /// Takes the newest release as the anchor. What got a little worse since the earlier anchor is accepted with that,
+    /// so it is shown, and a loss beyond the limit stops the move.
+    static int anchor() throws IOException, InterruptedException {
+        var newest = Control.newestRelease();
+        var earlier = Control.anchor();
+        if (earlier.isPresent() && earlier.get().equals(newest)) {
+            Log.system(newest + " is the anchor already");
+            return NOTHING_WORSE;
+        }
+        if (earlier.isPresent() && loses(newest)) {
+            Log.error("%s stays the anchor: with %s, this loss would never show again".formatted(earlier.get(), newest));
+            return WORSE;
+        }
+        Control.moveAnchor(newest);
+        Log.system("%s is the anchor now, commit %s".formatted(newest, Entity.ANCHOR_FILE));
+        return NOTHING_WORSE;
+    }
+
+    static boolean loses(String newest) throws IOException, InterruptedException {
+        var measured = Control.measured(newest).orElseThrow(() -> new IllegalStateException(
+                "%s was not measured here against the anchor, run `%s release` first".formatted(newest, NAME)));
+        var losses = Control.compare(measured, Entity.Side.ANCHOR, Entity.Side.NOW, "--losses");
+        if (losses.exitCode() > 1) {
+            throw new IllegalStateException(losses.output());
+        }
+        IO.println(losses.withoutBanner());
+        return losses.exitCode() != 0;
+    }
+
+    static Entity.Round currentRound() throws IOException {
+        return Control.lastRound().orElseThrow(() -> new IllegalStateException("no round in %s, start one".formatted(Entity.LOG_FILE)));
+    }
+
+    static Path build(Path classes) throws IOException, InterruptedException {
+        Log.info("build");
+        Control.build(classes);
+        return classes;
+    }
+
+    static void test(Path classes) throws IOException, InterruptedException {
+        Log.info("test");
+        Control.test(classes);
+    }
+
+    static String profile(Entity.Round round, Entity.Side side) throws IOException, InterruptedException {
+        Log.info("profile " + round.workload());
+        return Control.profile(round, side);
+    }
+
+    static Path download(String released, Path jar) throws IOException, InterruptedException {
+        var address = URI.create(released);
+        Log.info("download " + address);
+        return Control.download(address, jar);
+    }
+
+    static void measure(Entity.Round round, Path folder, boolean trial) throws IOException, InterruptedException {
+        var taken = Control.measurements(folder, Entity.Side.AFTER).size();
+        for (var pair = taken + 1; pair <= taken + PAIRS; pair++) {
+            for (var side : Entity.Side.ofPair(pair)) {
+                Log.info("measure %s, %d of %d, leave the machine alone".formatted(side.label(), pair - taken, PAIRS));
+                // Both sides use the benchmark as it was at the start, so a change of the benchmark never looks like a change of the project.
+                Control.measure(Control.benchmarkOf(round), round.classes(side), trial, folder.resolve(side.measurement(pair)));
+            }
+        }
+    }
+
+    /// Shows how a version compares with an earlier one. The exit code is that of `zcompare`.
+    static Entity.Finished compared(String earlier, Path folder, Entity.Side before, Entity.Side after) throws IOException, InterruptedException {
+        var comparison = Control.compare(folder, before, after);
+        if (comparison.exitCode() > 1 && comparison.exitCode() != Entity.Finished.NO_RESULT) {
+            throw new IllegalStateException(comparison.output());
+        }
+        Log.system("\ncompared with " + earlier);
+        IO.println(comparison.withoutBanner());
+        return comparison;
+    }
+
+    static void warnIfBetter(Entity.Finished withAnchor) {
+        var better = Pattern.compile("([1-9]\\d*) better").matcher(withAnchor.output());
+        if (better.find()) {
+            Log.warning("%s metrics are better than the anchor, and could get worse again unnoticed: after the release, `%s anchor` moves it"
+                    .formatted(better.group(1), NAME));
+        }
+    }
+
+    /// The metrics are kept under the version, so an earlier version there gives them the wrong name.
+    static void warnIfReleased(String released) throws IOException, InterruptedException {
+        var tags = Control.tagsOf(released);
+        if (!tags.isEmpty()) {
+            Log.warning("%s names %s, which is released already as %s".formatted(Entity.VERSION_FILE, released, tags.getLast()));
+        }
+    }
+
+    /// Copied from https://github.com/AdamBien/zcl, 7d72b3e
+    enum Log {
+
+        ERROR("\u001B[38;2;220;50;47m", System.err),
+        INFO("\u001B[38;2;133;153;0m", System.out),
+        SYSTEM("\u001B[38;2;38;139;210m", System.out),
+        WARNING("\u001B[38;2;181;137;0m", System.out);
+
+        static final String RESET = "\u001B[0m";
+        String color;
+        PrintStream out;
+
+        Log(String color, PrintStream out) {
+            this.color = color;
+            this.out = out;
+        }
+
+        void out(String message) {
+            this.out.println(this.color + message + RESET);
+        }
+
+        static void error(String message) {
+            Log.ERROR.out(message);
+        }
+
+        static void error(String message, Exception e) {
+            Log.ERROR.out(message + ": " + e.getMessage());
+            e.printStackTrace(System.err);
+        }
+
+        static void info(String message) {
+            Log.INFO.out(message);
+        }
+
+        static void system(String message) {
+            Log.SYSTEM.out(message);
+        }
+
+        static void warning(String message) {
+            Log.WARNING.out(message);
+        }
     }
 }
 
-record Finished(int exitCode, String output) {
+interface Control {
 
-    /// Ends the round here when the command failed, and shows its output as the reason.
-    String orStop(String what) {
-        if (this.exitCode != 0) {
-            throw new IllegalStateException(what + ":\n" + this.output);
+    String GITHUB = "https://github.com/";
+    String TRIAL = "--trial";
+    /// How long `confirm` measures each time.
+    Duration ALONE_RUN = Duration.ofSeconds(4);
+    Pattern ANY_COLOR = Pattern.compile("\u001B\\[[0-9;]*m");
+
+    static Optional<Entity.Round> lastRound() throws IOException {
+        return Files.exists(Entity.LOG_FILE) ? Entity.Round.lastOf(Files.readString(Entity.LOG_FILE)) : Optional.empty();
+    }
+
+    /// Keeps the benchmark and the sources as they are, in a folder without the remains of a start that failed.
+    static void keepStart(Entity.Round round) throws IOException, InterruptedException {
+        var benchmark = benchmark();
+        remove(round.folder());
+        keepOutOfGit(Entity.ROUNDS);
+        Files.createDirectories(round.folder());
+        Files.copy(benchmark, round.file(benchmark.toString()));
+        Files.writeString(round.startTree(), snapshot());
+    }
+
+    static void open(Entity.Round round, String profile) throws IOException {
+        var head = Files.exists(Entity.LOG_FILE) ? "" : Entity.Round.HEAD;
+        Files.createDirectories(Entity.LOG_FILE.getParent());
+        append(head + round.entry(LocalDate.now(), environment(), profile));
+    }
+
+    /// Adds what `confirm` found, until another check replaces the result.
+    static void keepConfirmation(String table) throws IOException {
+        append(Entity.Round.confirmation(table));
+    }
+
+    static void append(String text) throws IOException {
+        Files.writeString(Entity.LOG_FILE, text, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+
+    static void keepResult(String comparison, String profile) throws IOException {
+        Files.writeString(Entity.LOG_FILE, Entity.Round.withResult(Files.readString(Entity.LOG_FILE), comparison, profile));
+    }
+
+    /// The change since the start of the round as a patch, new files included.
+    static String change(Entity.Round round) throws IOException, InterruptedException {
+        if (!Files.exists(round.startTree())) {
+            throw new IllegalStateException(round.folder() + " is gone, and the project of the start with it");
         }
-        return this.output;
-    }
-}
-
-/// One entry of the log. A person writes the expectation and the decision, `start` and `check` write the rest.
-/// Both are `open` until then. The log is the only state between `start` and `check` that a person edits, so its labels are fixed.
-record Round(int number, String title, String workload, String expectation, String decision) {
-
-    static final Pattern HEADING = Pattern.compile("(?m)^## (\\d+) (.+)$");
-    static final String RESULT = "\n### Result\n";
-
-    static Optional<Round> last() throws IOException {
-        if (!Files.exists(LOG_FILE)) {
-            return Optional.empty();
+        var change = run("git", "diff", "--no-color", "--no-ext-diff", "--binary", Files.readString(round.startTree()), snapshot())
+                .orStop("the state at the start of the round is gone, start a new one");
+        if (change.isEmpty()) {
+            throw new IllegalStateException("the code and the tests are as they were at the start of the round");
         }
-        var log = Files.readString(LOG_FILE);
-        return HEADING.matcher(log).results().reduce((_, later) -> later).map(heading -> {
-            var entry = log.substring(heading.start());
-            return new Round(Integer.parseInt(heading.group(1)), heading.group(2).strip(), field(entry, "Workload"),
-                    field(entry, "Expectation"), field(entry, "Decision"));
-        });
+        return change;
     }
 
-    static String field(String entry, String label) {
-        var matcher = Pattern.compile("(?m)^- " + label + ": (.*)$").matcher(entry);
-        if (!matcher.find()) {
-            throw new IllegalStateException("the last round in %s has no line `- %s: …`".formatted(LOG_FILE, label));
+    /// Another check of the same change adds measurements, a new change starts over.
+    static void forgetOtherChange(Entity.Round round, String change) throws IOException {
+        if (Files.exists(round.patch()) && Files.readString(round.patch()).equals(change)) {
+            return;
         }
-        return matcher.group(1).strip();
-    }
-
-    boolean isDecided() {
-        return !OPEN.equals(this.decision);
-    }
-
-    boolean isExpected() {
-        return !OPEN.equals(this.expectation);
-    }
-
-    Path folder() {
-        return ROUNDS.resolve("%02d-%s".formatted(this.number, this.title.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-")));
-    }
-
-    Path file(String fileName) {
-        return folder().resolve(fileName);
-    }
-
-    List<Path> measurements(String side) throws IOException {
-        return Round.measurements(folder(), side);
-    }
-
-    /// The benchmark as it was at the start.
-    Path benchmark() throws IOException {
-        try (var files = Files.list(folder())) {
-            return files.filter(file -> file.toString().endsWith("Bench")).findFirst()
-                    .orElseThrow(() -> new IllegalStateException(folder() + " is gone, and the benchmark with it"));
+        for (var side : List.of(Entity.Side.BEFORE, Entity.Side.AFTER)) {
+            for (var measurement : measurements(round.folder(), side)) {
+                Files.delete(measurement);
+            }
         }
+        Files.writeString(round.patch(), change);
+    }
+
+    /// Compiles into a folder of its own, so no side depends on when a jar was built. Holds what zb packs into the jar.
+    static void build(Path classes) throws IOException, InterruptedException {
+        empty(classes);
+        var layout = layout();
+        var command = new ArrayList<>(List.of("javac", "-d", classes.toString()));
+        try (var sources = Files.walk(layout.sources())) {
+            sources.map(Path::toString).filter(file -> file.endsWith(".java")).forEach(command::add);
+        }
+        run(Map.of(), command).orStop("the project does not compile");
+        for (var folder : layout.resources()) {
+            copyAll(folder, classes);
+        }
+        if (Files.exists(Entity.VERSION_FILE)) {
+            copy(Entity.VERSION_FILE, classes.resolve(Entity.VERSION_FILE));
+        }
+    }
+
+    static void test(Path classes) throws IOException, InterruptedException {
+        run("zunit", "-cp:" + classes).orStop("a test fails, nothing is measured");
+    }
+
+    static void measure(Path benchmark, Path classpath, boolean trial, Path measurement) throws IOException, InterruptedException {
+        var metrics = trial ? runBenchmark(benchmark, classpath, "--tsv", TRIAL) : runBenchmark(benchmark, classpath, "--tsv");
+        Files.writeString(measurement, metrics.orStop("the benchmark failed"));
+    }
+
+    static Entity.Finished compare(Path folder, Entity.Side before, Entity.Side after, String... options) throws IOException, InterruptedException {
+        var command = Stream.concat(Stream.of("zcompare", joined(measurements(folder, before)), joined(measurements(folder, after))),
+                Stream.of(options)).toList();
+        return run(Map.of(), command);
+    }
+
+    static String joined(List<Path> files) {
+        return files.stream().map(Path::toString).collect(Collectors.joining(","));
     }
 
     /// The measurements of one side, in the order they were taken.
-    static List<Path> measurements(Path folder, String side) throws IOException {
+    static List<Path> measurements(Path folder, Entity.Side side) throws IOException {
         try (var files = Files.list(folder)) {
-            return files.filter(file -> file.getFileName().toString().matches(side + "\\d+\\.tsv")).sorted().toList();
+            return files.filter(side::isMeasurement).sorted().toList();
         }
     }
 
-    void open(String profile) throws IOException {
-        var head = Files.exists(LOG_FILE) ? "" : """
+    /// The table of the profile without what surrounds it. This depends on the output of `zprofile`: its first line is the version,
+    /// and only the lines about the recording contain " samples".
+    static String profile(Entity.Round round, Entity.Side side) throws IOException, InterruptedException {
+        return run("zprofile", round.workload(), "--cp", round.classes(side).toString(), "--benchmark", benchmarkOf(round).toString(),
+                "--recording", round.file(side.label() + ".jfr").toString())
+                .orStop("the profile failed")
+                .lines().skip(1).filter(line -> !line.contains(" samples")).collect(Collectors.joining("\n"));
+    }
+
+    /// Reads the last line of the benchmark, which ends with a number of operations per second.
+    /// The separator between its thousands depends on the language of the machine.
+    static double rate(Entity.Round round, Entity.Side side, String workload) throws IOException, InterruptedException {
+        var output = runBenchmark(benchmarkOf(round), round.classes(side), "--only", workload, "--seconds", String.valueOf(ALONE_RUN.toSeconds()))
+                .orStop("the workload failed");
+        var rate = Pattern.compile("(\\d[^ ]*) operations per second").matcher(output);
+        if (!rate.find()) {
+            throw new IllegalStateException("the benchmark names no operations per second:\n" + output);
+        }
+        return Double.parseDouble(rate.group(1).replaceAll("\\D", ""));
+    }
+
+    /// Asked before the tests run, so a typing error does not cost their time.
+    static void requireWorkload(String workload, Path benchmark, Path classes) throws IOException, InterruptedException {
+        var usage = runBenchmark(benchmark, classes, "-help").orStop(benchmark.getFileName() + " does not run");
+        if (usage.lines().noneMatch(line -> line.replace("Names:", "").strip().equals(workload))) {
+            throw new IllegalStateException("no workload `%s`, `%s -help` lists them".formatted(workload, benchmark.getFileName()));
+        }
+    }
+
+    static void requireBenchmarked(Path benchmark, Path jar) throws IOException, InterruptedException {
+        if (!Files.isRegularFile(jar)) {
+            throw new IllegalStateException("no jar at " + jar);
+        }
+        runBenchmark(benchmark, jar, "-help").orStop("%s does not run with %s".formatted(benchmark, jar));
+    }
+
+    static Entity.Finished runBenchmark(Path benchmark, Path classpath, String... arguments) throws IOException, InterruptedException {
+        var command = Stream.concat(Stream.of("java", "--source", "25", "-cp", classpath.toString(), benchmark.toString()), Stream.of(arguments));
+        return run(Map.of(), command.toList());
+    }
+
+    /// The benchmark of the project: the only file in its folder whose name ends with Bench.
+    static Path benchmark() throws IOException {
+        try (var files = Files.list(Path.of(""))) {
+            var found = files.filter(Files::isRegularFile).filter(Control::isBenchmark).sorted().toList();
+            if (found.size() != 1) {
+                throw new IllegalStateException("the folder of the project needs one benchmark, a script with a name that ends with Bench, but has "
+                        + (found.isEmpty() ? "none" : found.stream().map(Path::toString).collect(Collectors.joining(", "))));
+            }
+            return found.getFirst();
+        }
+    }
+
+    /// The benchmark as it was at the start of the round.
+    static Path benchmarkOf(Entity.Round round) throws IOException {
+        try (var files = Files.list(round.folder())) {
+            return files.filter(Control::isBenchmark).findFirst()
+                    .orElseThrow(() -> new IllegalStateException(round.folder() + " is gone, and the benchmark with it"));
+        }
+    }
+
+    static boolean isBenchmark(Path file) {
+        return file.toString().endsWith("Bench");
+    }
+
+    /// The sources as a tree of git, written through an index of its own: neither the index of the user nor the history changes.
+    /// Nothing refers to the tree, so the garbage collection of git removes it after some weeks, and the round cannot go on.
+    static String snapshot() throws IOException, InterruptedException {
+        var index = Files.createTempFile("zround-", ".index");
+        Files.delete(index);
+        var ownIndex = Map.of("GIT_INDEX_FILE", index.toString());
+        try {
+            var command = Stream.of(List.of("git", "add", "-A", "--"), layout().codeAndTests(), List.of(":(exclude)*.DS_Store"))
+                    .flatMap(List::stream).toList();
+            run(ownIndex, command).orStop("git cannot read the sources");
+            return run(ownIndex, List.of("git", "write-tree")).orStop("git cannot keep the sources").strip();
+        } finally {
+            Files.deleteIfExists(index);
+        }
+    }
+
+    /// Where a project keeps its files, in the order in which zb and zunit look for them.
+    static Entity.Layout layout() {
+        var sources = firstFolder("src/main/java", "src")
+                .orElseThrow(() -> new IllegalStateException("no sources in src/main/java or src, run this in the folder of the project"));
+        var tests = firstFolder("src/test/java", "test").orElseThrow(() -> new IllegalStateException("no tests in src/test/java or test"));
+        return new Entity.Layout(sources, firstFolder("src/main/resources", "resources").stream().toList(), tests);
+    }
+
+    static Optional<Path> firstFolder(String... candidates) {
+        return Stream.of(candidates).map(Path::of).filter(Files::isDirectory).findFirst();
+    }
+
+    /// The address of the releases of the project, from the remote of its repository.
+    static String releases() throws IOException, InterruptedException {
+        var remote = run("git", "remote", "get-url", "origin").orStop("git knows no remote named origin").strip();
+        var repository = Pattern.compile("github\\.com[:/]([^/]+/[^/]+?)(\\.git)?/?$").matcher(remote);
+        if (!repository.find()) {
+            throw new IllegalStateException("%s is not on GitHub, name the jars: %s".formatted(remote, "release <last.jar> <anchor.jar>"));
+        }
+        return GITHUB + repository.group(1) + "/releases/";
+    }
+
+    /// GitHub answers the address of the newest release with a redirect to its tag.
+    static String newestRelease() throws IOException, InterruptedException {
+        var address = URI.create(releases() + "latest");
+        try (var client = client(HttpClient.Redirect.NEVER)) {
+            var target = client.send(request(address), HttpResponse.BodyHandlers.discarding()).headers().firstValue("location").orElse("");
+            var tag = target.lastIndexOf("/tag/");
+            if (tag < 0) {
+                throw new IllegalStateException("no release at " + address);
+            }
+            return target.substring(tag + "/tag/".length());
+        } catch (IOException failure) {
+            throw new IllegalStateException("cannot ask %s: %s".formatted(address, failure));
+        }
+    }
+
+    /// Fetches into a file beside the jar and moves it when it is complete, so a broken connection leaves no partial jar.
+    static Path download(URI address, Path jar) throws IOException, InterruptedException {
+        var part = jar.resolveSibling(jar.getFileName() + ".part");
+        try (var client = client(HttpClient.Redirect.NORMAL)) {
+            var status = client.send(request(address), HttpResponse.BodyHandlers.ofFile(part)).statusCode();
+            if (status != 200) {
+                throw new IllegalStateException("cannot download %s: status %d".formatted(address, status));
+            }
+            return Files.move(part, jar, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException failure) {
+            throw new IllegalStateException("cannot download %s: %s".formatted(address, failure));
+        } finally {
+            Files.deleteIfExists(part);
+        }
+    }
+
+    static HttpClient client(HttpClient.Redirect redirect) {
+        return HttpClient.newBuilder().followRedirects(redirect).connectTimeout(Duration.ofSeconds(10)).build();
+    }
+
+    static HttpRequest request(URI address) {
+        return HttpRequest.newBuilder(address).timeout(Duration.ofMinutes(1)).build();
+    }
+
+    static Optional<String> anchor() throws IOException {
+        return Files.exists(Entity.ANCHOR_FILE) ? Optional.of(Files.readString(Entity.ANCHOR_FILE).strip()).filter(tag -> !tag.isEmpty())
+                : Optional.empty();
+    }
+
+    static void moveAnchor(String tag) throws IOException {
+        Files.createDirectories(Entity.HISTORY);
+        Files.writeString(Entity.ANCHOR_FILE, tag + "\n");
+    }
+
+    /// Where `release` measured the version of a tag: v1.2 or, with the number of the build behind it, v1.2.34.
+    static Optional<Path> measured(String tag) throws IOException {
+        if (!Files.isDirectory(Entity.RELEASES)) {
+            return Optional.empty();
+        }
+        try (var folders = Files.list(Entity.RELEASES)) {
+            return folders.filter(Files::isDirectory).filter(folder -> isTagOf(folder.getFileName().toString(), tag))
+                    .max(Comparator.comparing(folder -> folder.getFileName().toString().length()));
+        }
+    }
+
+    static boolean isTagOf(String version, String tag) {
+        return tag.equals("v" + version) || tag.startsWith("v" + version + ".");
+    }
+
+    static List<String> tagsOf(String version) throws IOException, InterruptedException {
+        return run("git", "tag", "--list", "v" + version, "v" + version + ".*").orStop("git cannot list the releases").lines().toList();
+    }
+
+    static String version() throws IOException {
+        if (!Files.exists(Entity.VERSION_FILE)) {
+            throw new IllegalStateException("no %s, which names the version to measure".formatted(Entity.VERSION_FILE));
+        }
+        return Files.readString(Entity.VERSION_FILE).strip();
+    }
+
+    /// The version that `zb` puts into the jar, since every released jar has the same name.
+    static ModuleDescriptor.Version versionOf(Path jar) throws IOException {
+        try (var content = FileSystems.newFileSystem(jar)) {
+            return ModuleDescriptor.Version.parse(Files.readString(content.getPath(Entity.VERSION_FILE.toString())).strip());
+        } catch (NoSuchFileException _) {
+            throw new IllegalStateException("%s holds no %s, which zb puts into a jar when the project has one".formatted(jar, Entity.VERSION_FILE));
+        } catch (IllegalArgumentException unordered) {
+            throw new IllegalStateException("the %s in %s names no version to compare: %s".formatted(Entity.VERSION_FILE, jar, unordered.getMessage()));
+        }
+    }
+
+    static String jarName() throws IOException {
+        return zb().getProperty("jar.file.name", "app.jar");
+    }
+
+    /// The settings of zb, empty for a project that is built otherwise.
+    static Properties zb() throws IOException {
+        var settings = new Properties();
+        if (Files.exists(Path.of(".zb"))) {
+            try (var file = Files.newBufferedReader(Path.of(".zb"))) {
+                settings.load(file);
+            }
+        }
+        return settings;
+    }
+
+    /// Both runs in one file that `zcompare` reads like the output of one run, below what makes speeds comparable at all.
+    static void keepHistory(Path history, String released, List<Path> runs) throws IOException, InterruptedException {
+        var remarks = """
+                # Version: %s
+                # Commit: %s%s
+                # Date: %s
+                # Environment: %s
+                """.formatted(released, commit(), hasOwnChanges() ? " with uncommitted changes" : "", LocalDate.now(), environment());
+        var first = Files.readAllLines(runs.getFirst());
+        var second = Files.readAllLines(runs.getLast()).stream().filter(line -> !line.startsWith("#")).skip(1);
+        Files.createDirectories(history.getParent());
+        Files.writeString(history, remarks + Stream.concat(first.stream(), second).collect(Collectors.joining("\n", "", "\n")));
+    }
+
+    static String commit() throws IOException, InterruptedException {
+        return run("git", "rev-parse", "--short", "HEAD").orStop("git cannot name the commit").strip();
+    }
+
+    static boolean hasOwnChanges() throws IOException, InterruptedException {
+        var command = Stream.concat(Stream.of("git", "status", "--porcelain", "--"), layout().code().stream()).toList();
+        return run(Map.of(), command).orStop("git cannot read the sources").lines().anyMatch(line -> !line.endsWith(".DS_Store"));
+    }
+
+    static String environment() {
+        return "Java %s, %s %s, %d processors".formatted(Runtime.version(), System.getProperty("os.name"), System.getProperty("os.arch"),
+                Runtime.getRuntime().availableProcessors());
+    }
+
+    /// Not every project ignores the folders that this script writes to.
+    static void keepOutOfGit(Path folder) throws IOException {
+        Files.createDirectories(folder);
+        Files.writeString(folder.resolve(".gitignore"), "*\n");
+    }
+
+    static void empty(Path folder) throws IOException {
+        remove(folder);
+        Files.createDirectories(folder);
+    }
+
+    /// Only deletes what an earlier run of this script wrote.
+    static void remove(Path folder) throws IOException {
+        if (!Files.exists(folder)) {
+            return;
+        }
+        try (var files = Files.walk(folder)) {
+            for (var file : files.sorted(Comparator.reverseOrder()).toList()) {
+                Files.delete(file);
+            }
+        }
+    }
+
+    static void copyAll(Path folder, Path target) throws IOException {
+        try (var files = Files.walk(folder)) {
+            for (var file : files.filter(Files::isRegularFile).toList()) {
+                copy(file, target.resolve(folder.relativize(file)));
+            }
+        }
+    }
+
+    static void copy(Path file, Path copy) throws IOException {
+        Files.createDirectories(copy.getParent());
+        Files.copy(file, copy, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    static Entity.Finished run(String... command) throws IOException, InterruptedException {
+        return run(Map.of(), List.of(command));
+    }
+
+    /// The input is closed, so no command waits for an answer, and the colors are removed, because the output goes into the log.
+    static Entity.Finished run(Map<String, String> environment, List<String> command) throws IOException, InterruptedException {
+        try {
+            var builder = new ProcessBuilder(command).redirectErrorStream(true);
+            builder.environment().putAll(environment);
+            var process = builder.start();
+            process.getOutputStream().close();
+            var output = new String(process.getInputStream().readAllBytes());
+            return new Entity.Finished(process.waitFor(), ANY_COLOR.matcher(output).replaceAll(""));
+        } catch (IOException missing) {
+            throw new IllegalStateException("cannot run %s: %s".formatted(command.getFirst(), missing.getMessage()));
+        }
+    }
+}
+
+interface Entity {
+
+    Path HISTORY = Path.of("benchmarks");
+    Path LOG_FILE = HISTORY.resolve("rounds.md");
+    Path ANCHOR_FILE = HISTORY.resolve("anchor.txt");
+    Path ROUNDS = Path.of("target", "rounds");
+    Path RELEASES = Path.of("target", "releases");
+    Path VERSION_FILE = Path.of("version.txt");
+
+    /// One entry of the log. A person writes the expectation and the decision, `start` and `check` write the rest.
+    /// Both are `open` until then. The log is the only state between `start` and `check` that a person edits, so its labels are fixed.
+    record Round(int number, String title, String workload, String expectation, String decision) {
+
+        static final String OPEN = "open";
+        static final Pattern HEADING = Pattern.compile("(?m)^## (\\d+) (.+)$");
+        static final String RESULT = "\n### Result\n";
+        static final String HEAD = """
                 # Rounds
 
                 Each round is one change for speed or memory, measured before and after with `zround`.
                 Write the expectation before the change, and the decision, kept or discarded and why, after the check.
                 """;
-        Files.createDirectories(LOG_FILE.getParent());
-        Files.writeString(LOG_FILE, head + """
 
-                ## %02d %s
-                - Date: %s
-                - Environment: %s
-                - Workload: %s
-                - Expectation: %s
-                - Decision: %s
-
-                ### Before
-                ```
-                %s
-                ```
-                """.formatted(this.number, this.title, LocalDate.now(), environment(), this.workload, OPEN, OPEN, profile),
-                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-    }
-
-    /// Adds what `confirm` found, until another check replaces the result.
-    void confirmed(String table) throws IOException {
-        Files.writeString(LOG_FILE, """
-
-                ### Alone
-                ```
-                %s
-                ```
-                """.formatted(table), StandardOpenOption.APPEND);
-    }
-
-    /// Replaces the result of an earlier check of the same round.
-    void result(String comparison, String profile) throws IOException {
-        var log = Files.readString(LOG_FILE);
-        var entry = HEADING.matcher(log).results().reduce((_, later) -> later).orElseThrow().start();
-        var earlier = log.indexOf(RESULT, entry);
-        Files.writeString(LOG_FILE, (earlier < 0 ? log : log.substring(0, earlier)) + RESULT + """
-                ```
-                %s
-
-                %s
-                ```
-                """.formatted(comparison, profile));
-    }
-}
-
-/// Where a project keeps its files, in the order in which zb and zunit look for them.
-record Layout(Path sources, Optional<Path> resources, Path tests) {
-
-    static Layout ofProject() {
-        var sources = first("src/main/java", "src")
-                .orElseThrow(() -> new IllegalStateException("no sources in src/main/java or src, run this in the folder of the project"));
-        var tests = first("src/test/java", "test").orElseThrow(() -> new IllegalStateException("no tests in src/test/java or test"));
-        return new Layout(sources, first("src/main/resources", "resources"), tests);
-    }
-
-    static Optional<Path> first(String... candidates) {
-        return Stream.of(candidates).map(Path::of).filter(Files::isDirectory).findFirst();
-    }
-
-    List<String> code() {
-        return Stream.concat(Stream.of(this.sources), this.resources.stream()).map(Path::toString).toList();
-    }
-
-    List<String> codeAndTests() {
-        return Stream.concat(code().stream(), Stream.of(this.tests.toString())).toList();
-    }
-}
-
-/// The benchmark of the project: the only file in its folder whose name ends with Bench.
-static Path benchmark() throws IOException {
-    try (var files = Files.list(Path.of(""))) {
-        var found = files.filter(Files::isRegularFile).filter(file -> file.toString().endsWith("Bench")).sorted().toList();
-        if (found.size() != 1) {
-            throw new IllegalStateException("the folder of the project needs one benchmark, a script with a name that ends with Bench, but has "
-                    + (found.isEmpty() ? "none" : found.stream().map(Path::toString).collect(Collectors.joining(", "))));
+        static Round opened(int number, String title, String workload) {
+            return new Round(number, title.strip(), workload.strip(), OPEN, OPEN);
         }
-        return found.getFirst();
-    }
-}
 
-/// The settings of zb, empty for a project that is built otherwise.
-static Properties zb() throws IOException {
-    var settings = new Properties();
-    if (Files.exists(Path.of(".zb"))) {
-        try (var file = Files.newBufferedReader(Path.of(".zb"))) {
-            settings.load(file);
+        static Optional<Round> lastOf(String log) {
+            return lastHeading(log).map(heading -> of(heading, log.substring(heading.start())));
         }
-    }
-    return settings;
-}
 
-/// The address of the releases of the project, from the remote of its repository.
-static String releases() throws IOException, InterruptedException {
-    var remote = run("git", "remote", "get-url", "origin").orStop("git knows no remote named origin").strip();
-    var repository = Pattern.compile("github\\.com[:/]([^/]+/[^/]+?)(\\.git)?/?$").matcher(remote);
-    if (!repository.find()) {
-        throw new IllegalStateException("%s is not on GitHub, name the jars: %s".formatted(remote, "release <last.jar> <anchor.jar>"));
-    }
-    return GITHUB + repository.group(1) + "/releases/";
-}
+        static Optional<MatchResult> lastHeading(String log) {
+            return HEADING.matcher(log).results().reduce((_, later) -> later);
+        }
 
-/// Not every project ignores the folders that this script writes to.
-static void keepOutOfGit(Path folder) throws IOException {
-    Files.createDirectories(folder);
-    Files.writeString(folder.resolve(".gitignore"), "*\n");
-}
+        static Round of(MatchResult heading, String entry) {
+            return new Round(Integer.parseInt(heading.group(1)), heading.group(2).strip(), field(entry, "Workload"),
+                    field(entry, "Expectation"), field(entry, "Decision"));
+        }
 
-static String environment() {
-    return "Java %s, %s %s, %d processors".formatted(Runtime.version(), System.getProperty("os.name"), System.getProperty("os.arch"),
-            Runtime.getRuntime().availableProcessors());
-}
-
-/// The input is closed, so no command waits for an answer, and the colors are removed, because the output goes into the log.
-static Finished run(Map<String, String> environment, List<String> command) throws IOException, InterruptedException {
-    try {
-        var builder = new ProcessBuilder(command).redirectErrorStream(true);
-        builder.environment().putAll(environment);
-        var process = builder.start();
-        process.getOutputStream().close();
-        var output = new String(process.getInputStream().readAllBytes());
-        return new Finished(process.waitFor(), Log.withoutColor(output));
-    } catch (IOException missing) {
-        throw new IllegalStateException("cannot run %s: %s".formatted(command.getFirst(), missing.getMessage()));
-    }
-}
-
-static Finished run(String... command) throws IOException, InterruptedException {
-    return run(Map.of(), List.of(command));
-}
-
-/// Compiles into a folder of its own, so no side depends on when a jar was built. Holds what zb packs into the jar.
-static Path build(Path classes) throws IOException, InterruptedException {
-    Log.INFO.out("build");
-    remove(classes);
-    Files.createDirectories(classes);
-    var layout = Layout.ofProject();
-    var command = new ArrayList<>(List.of("javac", "-d", classes.toString()));
-    try (var sources = Files.walk(layout.sources())) {
-        sources.map(Path::toString).filter(file -> file.endsWith(".java")).forEach(command::add);
-    }
-    run(Map.of(), command).orStop("the project does not compile");
-    if (layout.resources().isPresent()) {
-        var folder = layout.resources().get();
-        try (var resources = Files.walk(folder)) {
-            for (var resource : resources.filter(Files::isRegularFile).toList()) {
-                copy(resource, classes.resolve(folder.relativize(resource)));
+        static String field(String entry, String label) {
+            var matcher = Pattern.compile("(?m)^- " + label + ": (.*)$").matcher(entry);
+            if (!matcher.find()) {
+                throw new IllegalStateException("the last round in %s has no line `- %s: …`".formatted(LOG_FILE, label));
             }
+            return matcher.group(1).strip();
+        }
+
+        /// The log with the result of its last round, which replaces the one of an earlier check.
+        static String withResult(String log, String comparison, String profile) {
+            var earlier = log.indexOf(RESULT, lastHeading(log).orElseThrow().start());
+            return (earlier < 0 ? log : log.substring(0, earlier)) + RESULT + """
+                    ```
+                    %s
+
+                    %s
+                    ```
+                    """.formatted(comparison, profile);
+        }
+
+        static String confirmation(String table) {
+            return """
+
+                    ### Alone
+                    ```
+                    %s
+                    ```
+                    """.formatted(table);
+        }
+
+        String entry(LocalDate date, String environment, String profile) {
+            return """
+
+                    ## %02d %s
+                    - Date: %s
+                    - Environment: %s
+                    - Workload: %s
+                    - Expectation: %s
+                    - Decision: %s
+
+                    ### Before
+                    ```
+                    %s
+                    ```
+                    """.formatted(this.number, this.title, date, environment, this.workload, this.expectation, this.decision, profile);
+        }
+
+        boolean isDecided() {
+            return !OPEN.equals(this.decision);
+        }
+
+        boolean isExpected() {
+            return !OPEN.equals(this.expectation);
+        }
+
+        Path folder() {
+            return ROUNDS.resolve("%02d-%s".formatted(this.number, this.title.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-")));
+        }
+
+        Path file(String fileName) {
+            return folder().resolve(fileName);
+        }
+
+        Path classes(Side side) {
+            return file(side.label());
+        }
+
+        Path startTree() {
+            return file("start.tree");
+        }
+
+        Path patch() {
+            return file("change.patch");
         }
     }
-    if (Files.exists(VERSION_FILE)) {
-        copy(VERSION_FILE, classes.resolve(VERSION_FILE));
-    }
-    return classes;
-}
 
-static void copy(Path file, Path copy) throws IOException {
-    Files.createDirectories(copy.getParent());
-    Files.copy(file, copy, StandardCopyOption.REPLACE_EXISTING);
-}
+    /// What is measured: the project before and after the change of a round, or as it is now with two released versions.
+    /// Two benchmarks at the same time slow each other down, so the sides take turns. The second half of the turns goes backwards:
+    /// a machine that gets slower meanwhile slows down all sides alike.
+    enum Side {
 
-/// Only deletes what an earlier check of this script built.
-static void remove(Path folder) throws IOException {
-    if (!Files.exists(folder)) {
-        return;
-    }
-    try (var files = Files.walk(folder)) {
-        for (var file : files.sorted(Comparator.reverseOrder()).toList()) {
-            Files.delete(file);
+        BEFORE, AFTER, LAST, ANCHOR, NOW;
+
+        static final List<Side> OF_RELEASE = List.of(LAST, ANCHOR, NOW, NOW, ANCHOR, LAST);
+
+        static List<Side> ofPair(int pair) {
+            return pair % 2 == 1 ? List.of(BEFORE, AFTER) : List.of(AFTER, BEFORE);
+        }
+
+        String label() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+
+        String measurement(int run) {
+            return "%s%d.tsv".formatted(label(), run);
+        }
+
+        boolean isMeasurement(Path file) {
+            return file.getFileName().toString().matches(label() + "\\d+\\.tsv");
         }
     }
-}
 
-static void test(Path classes) throws IOException, InterruptedException {
-    Log.INFO.out("test");
-    run("zunit", "-cp:" + classes).orStop("a test fails, nothing is measured");
-}
+    enum Verdict {
 
-/// Measures one after the other, because two benchmarks at the same time slow each other down, and in the order before, after,
-/// after, before: a machine that gets slower meanwhile slows down both sides alike.
-static void measure(Round round, Path folder, boolean trial) throws IOException, InterruptedException {
-    var taken = Round.measurements(folder, AFTER).size();
-    for (var pair = taken + 1; pair <= taken + PAIRS; pair++) {
-        for (var side : pair % 2 == 1 ? List.of(BEFORE, AFTER) : List.of(AFTER, BEFORE)) {
-            Log.INFO.out("measure %s, %d of %d, leave the machine alone".formatted(side, pair - taken, PAIRS));
-            // Both sides use the benchmark as it was at the start, so a change of the benchmark never looks like a change of the project.
-            Files.writeString(folder.resolve("%s%d.tsv".formatted(side, pair)), metrics(round.benchmark(), round.file(side), trial));
+        SAME("no difference"),
+        BETTER("better"),
+        WORSE("worse");
+
+        String text;
+
+        Verdict(String text) {
+            this.text = text;
         }
     }
-}
 
-static String metrics(Path benchmark, Path classpath, boolean trial) throws IOException, InterruptedException {
-    var command = List.of("java", "--source", "25", "-cp", classpath.toString(), benchmark.toString(), "--tsv");
-    return run(Map.of(), trial ? Stream.concat(command.stream(), Stream.of(TRIAL)).toList() : command).orStop("the benchmark failed");
-}
+    /// The operations per second of one workload, measured without the others, from the lowest to the highest.
+    record Alone(String workload, List<Double> before, List<Double> after) {
 
-/// The table of the profile without what surrounds it. This depends on the output of `zprofile`: its first line is the version,
-/// and only the lines about the recording contain " samples".
-static String profile(Round round, String side, Path classes) throws IOException, InterruptedException {
-    Log.INFO.out("profile " + round.workload());
-    var output = run("zprofile", round.workload(), "--cp", classes.toString(), "--benchmark", round.benchmark().toString(),
-            "--recording", round.file(side + ".jfr").toString())
-            .orStop("the profile failed");
-    return output.lines().skip(1).filter(line -> !line.contains(" samples")).collect(Collectors.joining("\n"));
-}
+        /// In percent, as in `zcompare`.
+        static final double LIMIT = 10;
 
-/// The sources as a tree of git, written through an index of its own: neither the index of the user nor the history changes.
-/// Nothing refers to the tree, so the garbage collection of git removes it after some weeks, and the round cannot go on.
-static String snapshot(Round round) throws IOException, InterruptedException {
-    var index = Files.createTempFile("zround-", ".index");
-    Files.delete(index);
-    var ownIndex = Map.of("GIT_INDEX_FILE", index.toString());
-    try {
-        var command = Stream.of(List.of("git", "add", "-A", "--"), Layout.ofProject().codeAndTests(), List.of(":(exclude)*.DS_Store"))
-                .flatMap(List::stream).toList();
-        run(ownIndex, command).orStop("git cannot read the sources");
-        return run(ownIndex, List.of("git", "write-tree")).orStop("git cannot keep the sources").strip();
-    } finally {
-        Files.deleteIfExists(index);
-    }
-}
-
-/// The change as a patch, new files included. Empty when there is nothing to measure.
-static String changeSince(String tree, Round round) throws IOException, InterruptedException {
-    return run("git", "diff", "--no-color", "--no-ext-diff", "--binary", tree, snapshot(round))
-            .orStop("the state at the start of the round is gone, start a new one");
-}
-
-/// Opens a round for one change: tests and profiles the project as it is, and keeps what `check` needs to compare with it.
-/// The log gets its entry last, so a start that fails leaves no round behind.
-void start(String title, String workload) throws IOException, InterruptedException {
-    var last = Round.last();
-    if (last.isPresent() && !last.get().isDecided()) {
-        throw new IllegalStateException("round %d has no decision yet, write it into %s".formatted(last.get().number(), LOG_FILE));
-    }
-    var round = new Round(last.map(Round::number).orElse(0) + 1, title.strip(), workload.strip(), OPEN, OPEN);
-    var benchmark = benchmark();
-    remove(round.folder());
-    keepOutOfGit(ROUNDS);
-    Files.createDirectories(round.folder());
-    Files.copy(benchmark, round.file(benchmark.toString()));
-    Files.writeString(round.file("start.tree"), snapshot(round));
-    var classes = build(round.file(BEFORE));
-    requireWorkload(round.workload(), benchmark, classes);
-    test(classes);
-    var profile = profile(round, BEFORE, classes);
-    round.open(profile);
-    IO.println(profile);
-    Log.SYSTEM.out("round %d is open: write the expectation into %s, make one change, then run `%s check`"
-            .formatted(round.number(), LOG_FILE, name));
-}
-
-/// Asked before the tests run, so a typing error does not cost their time.
-static void requireWorkload(String workload, Path benchmark, Path classes) throws IOException, InterruptedException {
-    var usage = run("java", "--source", "25", "-cp", classes.toString(), benchmark.toString(), "-help").orStop(benchmark + " does not run");
-    if (usage.lines().noneMatch(line -> line.replace("Names:", "").strip().equals(workload))) {
-        throw new IllegalStateException("no workload `%s`, `%s -help` lists them".formatted(workload, benchmark.getFileName()));
-    }
-}
-
-/// Tests the change, measures it in turn with the project of the start, and writes the result into the log.
-/// The expectation has to be there before, so the result cannot shape it.
-/// The answer is the exit code of `zcompare`: 0 when nothing got worse.
-int check(boolean trial) throws IOException, InterruptedException {
-    var round = Round.last().orElseThrow(() -> new IllegalStateException("no round in %s, start one".formatted(LOG_FILE)));
-    if (round.isDecided()) {
-        throw new IllegalStateException("round %d is decided, start a new one".formatted(round.number()));
-    }
-    if (!round.isExpected()) {
-        throw new IllegalStateException("write what you expect of round %d into %s before you measure".formatted(round.number(), LOG_FILE));
-    }
-    if (!Files.exists(round.file("start.tree"))) {
-        throw new IllegalStateException(round.folder() + " is gone, and the project of the start with it");
-    }
-    var change = changeSince(Files.readString(round.file("start.tree")), round);
-    if (change.isEmpty()) {
-        throw new IllegalStateException("the code and the tests are as they were at the start of the round");
-    }
-    var classes = build(round.file(AFTER));
-    test(classes);
-    if (trial) {
-        return tried(round);
-    }
-    forgetOtherChange(round, change);
-    measure(round, round.folder(), false);
-    var comparison = run("zcompare", joined(round.measurements(BEFORE)), joined(round.measurements(AFTER)));
-    if (comparison.exitCode() > 1) {
-        throw new IllegalStateException("nothing is written into %s:\n%s".formatted(LOG_FILE, comparison.output()));
-    }
-    var profile = profile(round, AFTER, classes);
-    round.result(comparison.output().lines().skip(1).collect(Collectors.joining("\n")), profile);
-    IO.println(comparison.output() + "\n" + profile);
-    if (comparison.exitCode() != 0) {
-        Log.WARNING.out("this can be chance: `%s confirm <workload>` measures one workload alone".formatted(name));
-    }
-    Log.SYSTEM.out("the change is kept as %s, write the decision into %s".formatted(round.file("change.patch"), LOG_FILE));
-    return comparison.exitCode();
-}
-
-/// Measures one workload alone, before and after in turn, since a metric among many can seem worse by chance.
-/// The answer is 1 when it did get worse.
-int confirm(String workload) throws IOException, InterruptedException {
-    var round = Round.last().orElseThrow(() -> new IllegalStateException("no round in %s, start one".formatted(LOG_FILE)));
-    if (!Files.isDirectory(round.file(AFTER))) {
-        throw new IllegalStateException("round %d has nothing to confirm, run `%s check` first".formatted(round.number(), name));
-    }
-    requireWorkload(workload, round.benchmark(), round.file(AFTER));
-    var rates = new HashMap<String, List<Double>>(Map.of(BEFORE, new ArrayList<>(), AFTER, new ArrayList<>()));
-    for (var pair = 1; pair <= ALONE; pair++) {
-        Log.INFO.out("measure %s, %d of %d, leave the machine alone".formatted(workload, pair, ALONE));
-        for (var side : pair % 2 == 1 ? List.of(BEFORE, AFTER) : List.of(AFTER, BEFORE)) {
-            rates.get(side).add(rate(round, side, workload));
+        static Alone of(String workload, List<Double> before, List<Double> after) {
+            return new Alone(workload, before.stream().sorted().toList(), after.stream().sorted().toList());
         }
-    }
-    var before = rates.get(BEFORE).stream().sorted().toList();
-    var after = rates.get(AFTER).stream().sorted().toList();
-    var change = 100 * (median(after) - median(before)) / median(before);
-    var overlap = before.getFirst() <= after.getLast() && after.getFirst() <= before.getLast();
-    var differs = Math.abs(change) > LIMIT && !overlap;
-    var verdict = !differs ? "no difference" : change > 0 ? "better" : "worse";
-    var table = """
-            %s, alone, %d times each in turn: %s, %+.0f%%
-            before  %s operations per second
-            after   %s operations per second""".formatted(workload, ALONE, verdict, change, shown(before), shown(after));
-    round.confirmed(table);
-    IO.println(table);
-    return verdict.equals("worse") ? 1 : 0;
-}
 
-/// Reads the last line of the benchmark, which ends with a number of operations per second.
-/// The separator between its thousands depends on the language of the machine.
-static double rate(Round round, String side, String workload) throws IOException, InterruptedException {
-    var output = run("java", "--source", "25", "-cp", round.file(side).toString(), round.benchmark().toString(), "--only", workload,
-            "--seconds", String.valueOf(ALONE_SECONDS)).orStop("the workload failed");
-    var rate = Pattern.compile("(\\d[^ ]*) operations per second").matcher(output);
-    if (!rate.find()) {
-        throw new IllegalStateException("the benchmark names no operations per second:\n" + output);
-    }
-    return Double.parseDouble(rate.group(1).replaceAll("\\D", ""));
-}
-
-static double median(List<Double> sorted) {
-    return (sorted.get((sorted.size() - 1) / 2) + sorted.get(sorted.size() / 2)) / 2;
-}
-
-static String shown(List<Double> rates) {
-    return rates.stream().map("%,.0f"::formatted).collect(Collectors.joining("  "));
-}
-
-/// A trial goes through the same steps in a folder of its own: neither the log nor the measurements of the round change.
-static int tried(Round round) throws IOException, InterruptedException {
-    var folder = round.file("trial");
-    remove(folder);
-    Files.createDirectories(folder);
-    measure(round, folder, true);
-    return compared("the start of the round", Round.measurements(folder, BEFORE), Round.measurements(folder, AFTER)).exitCode();
-}
-
-/// Another check of the same change adds measurements, a new change starts over.
-static void forgetOtherChange(Round round, String change) throws IOException {
-    var patch = round.file("change.patch");
-    if (Files.exists(patch) && Files.readString(patch).equals(change)) {
-        return;
-    }
-    for (var side : List.of(BEFORE, AFTER)) {
-        for (var measurement : round.measurements(side)) {
-            Files.delete(measurement);
+        double change() {
+            return 100 * (median(this.after) - median(this.before)) / median(this.before);
         }
-    }
-    Files.writeString(patch, change);
-}
 
-int release(boolean trial) throws IOException, InterruptedException {
-    var releases = releases();
-    if (!Files.exists(ANCHOR_FILE)) {
-        throw new IllegalStateException("no anchor to compare with, `%s anchor` takes the newest release".formatted(name));
-    }
-    var tag = Files.readString(ANCHOR_FILE).strip();
-    keepOutOfGit(RELEASES);
-    // The jar of a tag never changes, so it is fetched once.
-    var anchor = RELEASES.resolve(tag + ".jar");
-    if (!Files.exists(anchor)) {
-        download("%sdownload/%s/%s".formatted(releases, tag, jarName()), anchor);
-    }
-    return release(download(releases + "latest/download/" + jarName(), RELEASES.resolve(LAST + ".jar")), anchor, trial);
-}
-
-static String jarName() throws IOException {
-    return zb().getProperty("jar.file.name", "app.jar");
-}
-
-/// Fetches into a file beside the jar and moves it when it is complete, so a broken connection leaves no partial jar.
-static Path download(String released, Path jar) throws IOException, InterruptedException {
-    var address = URI.create(released);
-    Log.INFO.out("download " + address);
-    var part = jar.resolveSibling(jar.getFileName() + ".part");
-    try (var client = client(HttpClient.Redirect.NORMAL)) {
-        var status = client.send(request(address), HttpResponse.BodyHandlers.ofFile(part)).statusCode();
-        if (status != 200) {
-            throw new IllegalStateException("cannot download %s: status %d".formatted(address, status));
+        boolean overlaps() {
+            return this.before.getFirst() <= this.after.getLast() && this.after.getFirst() <= this.before.getLast();
         }
-        return Files.move(part, jar, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-    } catch (IOException failure) {
-        throw new IllegalStateException("cannot download %s: %s".formatted(address, failure));
-    } finally {
-        Files.deleteIfExists(part);
-    }
-}
 
-static HttpClient client(HttpClient.Redirect redirect) {
-    return HttpClient.newBuilder().followRedirects(redirect).connectTimeout(Duration.ofSeconds(10)).build();
-}
-
-static HttpRequest request(URI address) {
-    return HttpRequest.newBuilder(address).timeout(Duration.ofMinutes(1)).build();
-}
-
-/// GitHub answers the address of the newest release with a redirect to its tag.
-static String newestRelease() throws IOException, InterruptedException {
-    var address = URI.create(releases() + "latest");
-    try (var client = client(HttpClient.Redirect.NEVER)) {
-        var target = client.send(request(address), HttpResponse.BodyHandlers.discarding()).headers().firstValue("location").orElse("");
-        var tag = target.lastIndexOf("/tag/");
-        if (tag < 0) {
-            throw new IllegalStateException("no release at " + address);
-        }
-        return target.substring(tag + "/tag/".length());
-    } catch (IOException failure) {
-        throw new IllegalStateException("cannot ask %s: %s".formatted(address, failure));
-    }
-}
-
-/// Takes the newest release as the anchor. What got a little worse since the earlier anchor is accepted with that,
-/// so it is shown, and a loss beyond the limit stops the move.
-int anchor() throws IOException, InterruptedException {
-    var newest = newestRelease();
-    var earlier = Files.exists(ANCHOR_FILE) ? Files.readString(ANCHOR_FILE).strip() : "";
-    if (newest.equals(earlier)) {
-        Log.SYSTEM.out(newest + " is the anchor already");
-        return 0;
-    }
-    if (!earlier.isEmpty()) {
-        var measured = measured(newest);
-        var losses = run("zcompare", joined(Round.measurements(measured, ANCHOR)), joined(Round.measurements(measured, NOW)), "--losses");
-        IO.println(losses.output().lines().skip(1).collect(Collectors.joining("\n")));
-        if (losses.exitCode() != 0) {
-            Log.ERROR.out("%s stays the anchor: with %s, this loss would never show again".formatted(earlier, newest));
-            return 1;
-        }
-    }
-    Files.createDirectories(HISTORY);
-    Files.writeString(ANCHOR_FILE, newest + "\n");
-    Log.SYSTEM.out("%s is the anchor now, commit %s".formatted(newest, ANCHOR_FILE));
-    return 0;
-}
-
-/// Where `release` measured the version of a tag: v1.2 or, with the number of the build behind it, v1.2.34.
-static Path measured(String tag) throws IOException {
-    if (Files.isDirectory(RELEASES)) {
-        try (var folders = Files.list(RELEASES)) {
-            var measured = folders.filter(Files::isDirectory).filter(folder -> isTagOf(folder.getFileName().toString(), tag))
-                    .max(Comparator.comparing(folder -> folder.getFileName().toString().length()));
-            if (measured.isPresent()) {
-                return measured.get();
+        Verdict verdict() {
+            if (overlaps() || Math.abs(change()) <= LIMIT) {
+                return Verdict.SAME;
             }
+            return change() > 0 ? Verdict.BETTER : Verdict.WORSE;
+        }
+
+        String table() {
+            return """
+                    %s, alone, %d times each in turn: %s, %+.0f%%
+                    before  %s operations per second
+                    after   %s operations per second""".formatted(this.workload, this.before.size(), verdict().text, change(),
+                    shown(this.before), shown(this.after));
+        }
+
+        static double median(List<Double> sorted) {
+            return (sorted.get((sorted.size() - 1) / 2) + sorted.get(sorted.size() / 2)) / 2;
+        }
+
+        static String shown(List<Double> rates) {
+            return rates.stream().map("%,.0f"::formatted).collect(Collectors.joining("  "));
         }
     }
-    throw new IllegalStateException("%s was not measured here against the anchor, run `%s release` first"
-            .formatted(tag, MethodHandles.lookup().lookupClass().getName()));
-}
 
-static boolean isTagOf(String version, String tag) {
-    return tag.equals("v" + version) || tag.startsWith("v" + version + ".");
-}
+    /// The resources are empty for a project without any.
+    record Layout(Path sources, List<Path> resources, Path tests) {
 
-/// Measures the project as it is in turn with two released jars, and keeps its metrics in the history.
-/// The last release shows a sudden loss, the anchor a slow one: many small losses that each pass as noise.
-/// The answer is the worse exit code of the two comparisons.
-int release(Path last, Path anchor, boolean trial) throws IOException, InterruptedException {
-    var benchmark = benchmark();
-    if (!Files.exists(VERSION_FILE)) {
-        throw new IllegalStateException("no %s, which names the version to measure".formatted(VERSION_FILE));
+        List<String> code() {
+            return Stream.concat(Stream.of(this.sources), this.resources.stream()).map(Path::toString).toList();
+        }
+
+        List<String> codeAndTests() {
+            return Stream.concat(code().stream(), Stream.of(this.tests.toString())).toList();
+        }
     }
-    requireBenchmarked(benchmark, last);
-    requireBenchmarked(benchmark, anchor);
-    var lastVersion = versionOf(last);
-    var anchorVersion = versionOf(anchor);
-    if (Version.parse(lastVersion).compareTo(Version.parse(anchorVersion)) < 0) {
-        throw new IllegalStateException("the last release %s is older than the anchor %s, swap them".formatted(lastVersion, anchorVersion));
-    }
-    var released = Files.readString(VERSION_FILE).strip();
-    warnIfReleased(released);
-    var folder = RELEASES.resolve(trial ? released + "-trial" : released);
-    remove(folder);
-    keepOutOfGit(RELEASES);
-    Files.createDirectories(folder);
-    var classes = build(folder.resolve(NOW));
-    test(classes);
-    var versions = Map.of(LAST, last, ANCHOR, anchor, NOW, classes);
-    var runs = new HashMap<String, List<Path>>();
-    // Each version runs once in both halves, so a machine that gets slower meanwhile slows down all of them alike.
-    for (var side : List.of(LAST, ANCHOR, NOW, NOW, ANCHOR, LAST)) {
-        var taken = runs.computeIfAbsent(side, _ -> new ArrayList<>());
-        Log.INFO.out("measure %s, %d of 2, leave the machine alone".formatted(side, taken.size() + 1));
-        var file = folder.resolve("%s%d.tsv".formatted(side, taken.size() + 1));
-        Files.writeString(file, metrics(benchmark, versions.get(side), trial));
-        taken.add(file);
-    }
-    var withLast = compared("the last release, " + lastVersion, runs.get(LAST), runs.get(NOW));
-    var withAnchor = compared("the anchor, " + anchorVersion, runs.get(ANCHOR), runs.get(NOW));
-    var exitCode = Math.max(withLast.exitCode(), withAnchor.exitCode());
-    var better = Pattern.compile("([1-9]\\d*) better").matcher(withAnchor.output());
-    if (exitCode == 0 && better.find()) {
-        Log.WARNING.out("%s metrics are better than the anchor, and could get worse again unnoticed: after the release, `%s anchor` moves it"
-                .formatted(better.group(1), name));
-    }
-    var history = (exitCode == NO_RESULT ? folder : HISTORY).resolve(released + ".tsv");
-    Files.createDirectories(history.getParent());
-    Files.writeString(history, history(released, runs.get(NOW)));
-    Log.SYSTEM.out("\nthe metrics of %s are kept as %s".formatted(released, history));
-    return exitCode;
-}
 
-static void requireBenchmarked(Path benchmark, Path jar) throws IOException, InterruptedException {
-    if (!Files.isRegularFile(jar)) {
-        throw new IllegalStateException("no jar at " + jar);
+    record Finished(int exitCode, String output) {
+
+        /// The exit code of `zcompare` for measurements that prove nothing.
+        static final int NO_RESULT = 3;
+
+        /// Ends the script here when the command failed, and shows its output as the reason.
+        String orStop(String what) {
+            if (this.exitCode != 0) {
+                throw new IllegalStateException(what + ":\n" + this.output);
+            }
+            return this.output;
+        }
+
+        /// Each script prints its name and version first.
+        String withoutBanner() {
+            return this.output.lines().skip(1).collect(Collectors.joining("\n"));
+        }
     }
-    run("java", "--source", "25", "-cp", jar.toString(), benchmark.toString(), "-help").orStop("%s does not run with %s".formatted(benchmark, jar));
-}
-
-/// The version that `zb` puts into the jar, since every released jar has the same name.
-static String versionOf(Path jar) throws IOException {
-    try (var content = FileSystems.newFileSystem(jar)) {
-        return Files.readString(content.getPath(VERSION_FILE.toString())).strip();
-    } catch (NoSuchFileException _) {
-        throw new IllegalStateException("%s holds no %s, which zb puts into a jar when the project has one".formatted(jar, VERSION_FILE));
-    }
-}
-
-/// The metrics are kept under the version, so an earlier version there gives them the wrong name.
-static void warnIfReleased(String released) throws IOException, InterruptedException {
-    var tags = run("git", "tag", "--list", "v" + released, "v" + released + ".*").orStop("git cannot list the releases").lines().toList();
-    if (!tags.isEmpty()) {
-        Log.WARNING.out("%s names %s, which is released already as %s".formatted(VERSION_FILE, released, tags.getLast()));
-    }
-}
-
-/// Both runs in one file that `zcompare` reads like the output of one run, below what makes speeds comparable at all.
-static String history(String released, List<Path> runs) throws IOException, InterruptedException {
-    var commit = run("git", "rev-parse", "--short", "HEAD").orStop("git cannot name the commit").strip();
-    var changed = run(Map.of(), Stream.concat(Stream.of("git", "status", "--porcelain", "--"), Layout.ofProject().code().stream()).toList())
-            .orStop("git cannot read the sources");
-    var ownChanges = changed.lines().anyMatch(line -> !line.endsWith(".DS_Store"));
-    var remarks = """
-            # Version: %s
-            # Commit: %s%s
-            # Date: %s
-            # Environment: %s
-            """.formatted(released, commit, ownChanges ? " with uncommitted changes" : "", LocalDate.now(), environment());
-    var first = Files.readAllLines(runs.getFirst());
-    var second = Files.readAllLines(runs.getLast()).stream().filter(line -> !line.startsWith("#")).skip(1);
-    return remarks + Stream.concat(first.stream(), second).collect(Collectors.joining("\n", "", "\n"));
-}
-
-/// Shows how the project as it is compares with an earlier version. The exit code is that of `zcompare`.
-static Finished compared(String earlier, List<Path> before, List<Path> now) throws IOException, InterruptedException {
-    var comparison = run("zcompare", joined(before), joined(now));
-    if (comparison.exitCode() > 1 && comparison.exitCode() != NO_RESULT) {
-        throw new IllegalStateException(comparison.output());
-    }
-    Log.SYSTEM.out("\ncompared with " + earlier);
-    IO.println(comparison.output().lines().skip(1).collect(Collectors.joining("\n")));
-    return comparison;
-}
-
-static String joined(List<Path> files) {
-    return files.stream().map(Path::toString).collect(Collectors.joining(","));
-}
-
-String usage() {
-    return """
-            Usage: %1$s start <title> <workload>   Test and profile the project as it is, and open a round
-                   %1$s check                      Test the change, and measure it in turn with the start
-                   %1$s confirm <workload>         Measure one workload of the round alone, when its result is in doubt
-                   %1$s release                    Test the project as it is, and measure it in turn with the last release and the anchor
-                   %1$s release <last> <anchor>    The same with two jars of your own choice
-                   %1$s anchor                     Take the newest release as the anchor
-              --trial   With check or release: measure once without warm-up, to try this script and not the project.
-                        A trial proves nothing, so nothing of it gets into %3$s
-              -help     Show this help
-              -version  Show version
-            Run it in the folder of the project, which needs a benchmark: a script with a name that ends with Bench.
-            The log is %2$s, everything else is in %4$s and %5$s. A second check of the same change adds measurements.
-            `release` needs no round. It downloads the last release, and the anchor, an older release that %7$s names.
-            It keeps the metrics as %3$s/<version>.tsv, with the version of %6$s.
-            It commits nothing and takes no change back.
-            Needs git, zunit, zcompare and zprofile on the PATH.
-            Exit code: 0 nothing got worse, 1 something got worse, 2 it cannot go on, 3 a trial, which proves nothing
-            """.formatted(name, LOG_FILE, HISTORY, ROUNDS, RELEASES, VERSION_FILE, ANCHOR_FILE);
 }
 
 void main(String... args) throws Exception {
-    IO.println(name + " " + version);
-    var trial = List.of(args).contains(TRIAL);
-    var arguments = Stream.of(args).filter(argument -> !argument.equals(TRIAL)).toList();
-    try {
-        if (arguments.isEmpty() || arguments.equals(List.of("-help"))) {
-            IO.println(usage());
-        } else if (!trial && arguments.size() == 3 && arguments.getFirst().equals("start")) {
-            start(arguments.get(1), arguments.get(2));
-        } else if (arguments.equals(List.of("check"))) {
-            System.exit(check(trial));
-        } else if (!trial && arguments.size() == 2 && arguments.getFirst().equals("confirm")) {
-            System.exit(confirm(arguments.getLast()));
-        } else if (!trial && arguments.equals(List.of("anchor"))) {
-            System.exit(anchor());
-        } else if (arguments.equals(List.of("release"))) {
-            System.exit(release(trial));
-        } else if (arguments.size() == 3 && arguments.getFirst().equals("release")) {
-            System.exit(release(Path.of(arguments.get(1)), Path.of(arguments.get(2)), trial));
-        } else if (!arguments.equals(List.of("-version"))) {
-            throw new IllegalStateException(usage());
-        }
-    } catch (IOException | IllegalStateException stopped) {
-        Log.ERROR.out(stopped.getMessage());
-        System.exit(2);
-    }
+    Boundary.run(List.of(args));
 }
