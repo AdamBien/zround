@@ -1,0 +1,105 @@
+#!/usr/bin/env -S java --source 25 -cp ./zbo/app.jar
+
+String name = MethodHandles.lookup().lookupClass().getName();
+String version = "2026-12-31.1";
+
+/// What the workloads need is prepared here, so it is not measured.
+static final List<String> TEXTS = new Random(42).ints(1_000).mapToObj(Integer::toHexString).toList();
+
+/// Replace these by what the users of your project wait for. Import the classes of the project at the top of this file.
+static final List<Workload> WORKLOADS = List.of(
+        new Workload("sort 1000 texts", () -> TEXTS.stream().sorted().toList()),
+        new Workload("join 1000 texts", () -> String.join(",", TEXTS)));
+
+/// Every answer goes in here, so the JVM cannot leave out work whose result nobody uses.
+static volatile Object answer;
+
+/// How often everything is measured.
+record Effort(int warmUps, int runs) {
+
+    static final Effort FULL = new Effort(2, 7);
+    static final Effort SHORT = new Effort(0, 1);
+
+    /// Judged by the numbers and not by the option, so a script that someone shortened by hand admits it too.
+    boolean isTrial() {
+        return this.warmUps < 2 || this.runs < 5;
+    }
+
+    String remark() {
+        return "# Measured: %s%d runs after %d warm-ups".formatted(isTrial() ? "trial, " : "", this.runs, this.warmUps);
+    }
+}
+
+record Workload(String name, Supplier<Object> work) {
+
+    static final Duration RUN = Duration.ofMillis(200);
+
+    /// Operations per second. `zprofile` counts only what runs in this method, so prepare data elsewhere.
+    double rate(Duration duration) {
+        var start = System.nanoTime();
+        var operations = 0L;
+        while (System.nanoTime() - start < duration.toNanos()) {
+            answer = this.work.get();
+            operations++;
+        }
+        return operations * 1e9 / (System.nanoTime() - start);
+    }
+
+    String tsv(List<Double> runs) {
+        var sorted = runs.stream().sorted().toList();
+        return Stream.of(this.name, "rate", "ops/s", "higher", quantile(sorted, 0.5), quantile(sorted, 0.25), quantile(sorted, 0.75))
+                .collect(Collectors.joining("\t"));
+    }
+
+    static String quantile(List<Double> sorted, double share) {
+        return String.format(Locale.ROOT, "%.1f", sorted.get((int) Math.round(share * (sorted.size() - 1))));
+    }
+}
+
+/// The workloads take turns, so a slow phase of the machine meets all of them.
+static void measure(Effort effort) {
+    var runs = new LinkedHashMap<Workload, List<Double>>();
+    for (var run = 0; run < effort.warmUps() + effort.runs(); run++) {
+        for (var workload : WORKLOADS) {
+            var rate = workload.rate(Workload.RUN);
+            if (run >= effort.warmUps()) {
+                runs.computeIfAbsent(workload, _ -> new ArrayList<>()).add(rate);
+            }
+        }
+    }
+    IO.println(effort.remark());
+    IO.println("benchmark\tmetric\tunit\tbetter\tmedian\tlower quartile\tupper quartile");
+    runs.forEach((workload, rates) -> IO.println(workload.tsv(rates)));
+}
+
+static Workload named(String name) {
+    return WORKLOADS.stream().filter(workload -> workload.name().equals(name)).findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("no workload named " + name));
+}
+
+String usage() {
+    return """
+            Usage: %1$s --tsv [--trial]            Measure everything, or once and without warm-up to try a script
+                   %1$s --only <name> [--seconds n]  Repeat one workload, 10 seconds by default
+              -help     Show this help
+              -version  Show version
+            Names: %2$s
+            """.formatted(name, WORKLOADS.stream().map(Workload::name).collect(Collectors.joining("\n       ")));
+}
+
+void main(String... args) {
+    var arguments = List.of(args);
+    if (arguments.contains("--tsv")) {
+        measure(arguments.contains("--trial") ? Effort.SHORT : Effort.FULL);
+        return;
+    }
+    IO.println(name + " " + version);
+    if (arguments.size() >= 2 && arguments.getFirst().equals("--only")) {
+        var seconds = arguments.size() == 4 && arguments.get(2).equals("--seconds") ? Long.parseLong(arguments.getLast()) : 10;
+        IO.println("%s: %,.0f operations per second".formatted(arguments.get(1), named(arguments.get(1)).rate(Duration.ofSeconds(seconds))));
+        return;
+    }
+    if (!arguments.equals(List.of("-version"))) {
+        IO.println(usage());
+    }
+}
